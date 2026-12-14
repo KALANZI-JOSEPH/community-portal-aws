@@ -1,0 +1,17 @@
+# Terraform: state can contain secrets and must never be committed
+*.tfstate
+*.tfstate.*
+.terraform/
+*.tfvars
+!*.tfvars.example
+crash.log
+
+# Build output and dependencies
+node_modules/
+frontend/dist/
+backend/build/
+backend/lambda.zip
+__pycache__/
+.pytest_cache/
+.venv/
+.env

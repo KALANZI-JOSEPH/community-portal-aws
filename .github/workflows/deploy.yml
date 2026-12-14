@@ -1,0 +1,92 @@
+name: Deploy
+
+# Runs when changes are merged (pushed) to main. The deploy job only starts if CI passes.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # lets the job request a GitHub OIDC token
+      contents: read
+    env:
+      TF_IN_AUTOMATION: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+          terraform_wrapper: false
+
+      - name: Assume AWS role with OIDC (no stored access keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Package backend
+        run: ./scripts/build_lambda.sh
+
+      - name: Terraform init
+        working-directory: terraform
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=community-portal/terraform.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION }}"
+
+      - name: Terraform plan
+        working-directory: terraform
+        run: terraform plan -input=false -var="build_id=${{ github.sha }}" -out=tfplan
+
+      - name: Terraform apply
+        working-directory: terraform
+        run: terraform apply -input=false -auto-approve tfplan
+
+      - name: Read Terraform outputs
+        id: tf
+        working-directory: terraform
+        run: |
+          echo "api_url=$(terraform output -raw api_url)" >> "$GITHUB_OUTPUT"
+          echo "bucket=$(terraform output -raw website_bucket)" >> "$GITHUB_OUTPUT"
+          echo "site=$(terraform output -raw website_url)" >> "$GITHUB_OUTPUT"
+
+      - name: Build frontend
+        working-directory: frontend
+        env:
+          VITE_API_URL: ${{ steps.tf.outputs.api_url }}
+          VITE_BUILD_ID: ${{ github.sha }}
+        run: |
+          npm ci
+          npm run build
+
+      - name: Publish to S3
+        run: aws s3 sync frontend/dist s3://${{ steps.tf.outputs.bucket }} --delete
+
+      - name: Smoke test the live deployment
+        run: |
+          curl -fsS "${{ steps.tf.outputs.site }}" > /dev/null
+          LIVE=$(curl -fsS "${{ steps.tf.outputs.api_url }}/api/version")
+          echo "Live API reports: $LIVE"
+          echo "$LIVE" | grep -q "${{ github.sha }}"
+          echo "Deployed ${{ github.sha }} to ${{ steps.tf.outputs.site }}" >> "$GITHUB_STEP_SUMMARY"

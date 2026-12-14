@@ -1,0 +1,4 @@
+# Copy to terraform.tfvars for local experiments (ignored by git).
+aws_region   = "eu-west-1"
+project_name = "community-portal"
+environment  = "prod"
